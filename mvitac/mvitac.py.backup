@@ -1,0 +1,344 @@
+"""
+MVitAC预训练脚本
+该脚本用于训练MVitAC（Multi-modal Vision and Tactile Contrastive Learning）模型
+使用Calandra和Touch-and-Go数据集进行多模态对比学习预训练
+"""
+
+import torch
+from torch.utils.data import random_split
+from data_aug.contrastive_learning_dataset import ContrastiveLearningDataset
+import wandb
+from torch.utils.tensorboard import SummaryWriter
+import os
+from tqdm import tqdm
+import logging
+from utils import accuracy, save_checkpoint
+from model import MultiModalMoCo
+from datetime import datetime
+import heapq
+
+# ============================================================================
+# 配置参数
+# ============================================================================
+
+config = {
+    # 数据集配置
+    "train_dataset_name": 'calandra_label_train',  # Calandra数据集
+    # "train_dataset_name": 'tag_train',  # Touch-and-Go数据集
+    "data_folder": "/data1/czz/szh/Calandra_data/calandra_objects_split_object_wise",  # Calandra数据文件夹
+    # "data_folder": "TAG_dataset",  # TAG数据文件夹
+    "model_name": "Calandra",  # 模型名称
+    
+    # 输入通道数配置
+    "num_channels": 6,  # Calandra数据集使用6通道（两个触觉传感器各3通道）
+    # "num_channels": 3,  # TAG数据集使用3通道
+    
+    # 训练超参数
+    "epochs": 240,  # 训练轮数
+    "log_every_n_epochs": 10,  # 每隔多少轮记录一次日志
+    "batch_size": 256,  # 批次大小
+    "num_workers": 16,  # 数据加载的工作进程数
+    
+    # 优化器参数
+    "lr": 1e-3,  # 学习率
+    "weight_decay": 1e-6,  # 权重衰减（L2正则化）
+    "momentum": 0.99,  # MoCo动量参数
+    
+    # 模型架构参数
+    "nn_model": 'resnet18',  # 骨干网络类型
+    "intra_dim": 128,  # 模态内对比学习的特征维度
+    "inter_dim": 128,  # 模态间对比学习的特征维度
+    "temperature": 0.07,  # 对比学习温度参数
+    
+    # 损失函数权重
+    "weight_inter_tv": 1,  # 视觉到触觉的跨模态损失权重
+    "weight_inter_vt": 1,  # 触觉到视觉的跨模态损失权重
+    "weight_intra_vision": 1,  # 视觉模态内损失权重
+    "weight_intra_tactile": 1,  # 触觉模态内损失权重
+    
+    # 其他配置
+    "pretrained_encoder": True,  # 是否使用预训练的编码器
+    "use_wandb": True  # 是否使用Weights & Biases进行日志记录
+}
+
+# ============================================================================
+# 数据准备
+# ============================================================================
+
+# 创建对比学习数据集实例
+dataset = ContrastiveLearningDataset(root_folder=config['data_folder'])
+
+# 获取训练数据集（参数2表示返回两个增强视图）
+train_dataset = dataset.get_dataset(config['train_dataset_name'], 2)
+
+# 创建数据加载器
+train_loader = torch.utils.data.DataLoader(
+    train_dataset, 
+    batch_size=config['batch_size'], 
+    shuffle=True,  # 打乱数据
+    num_workers=config['num_workers'],  # 多进程加载
+    drop_last=False,  # 不丢弃最后一个不完整的批次
+    pin_memory=True  # 将数据固定在内存中以加速GPU传输
+)
+
+# ============================================================================
+# 模型初始化
+# ============================================================================
+
+# 创建多模态MoCo模型
+model = MultiModalMoCo(
+    n_channels=config['num_channels'],  # 输入通道数
+    m=config['momentum'],  # 动量编码器的更新系数
+    T=config['temperature'],  # 温度参数
+    intra_dim=config['intra_dim'],  # 模态内特征维度
+    inter_dim=config['inter_dim'],  # 模态间特征维度
+    nn_model=config['nn_model'],  # 骨干网络
+    weight_inter_tv=config['weight_inter_tv'],  # 视觉->触觉损失权重
+    weight_inter_vt=config['weight_inter_vt'],  # 触觉->视觉损失权重
+    weight_intra_vision=config['weight_intra_vision'],  # 视觉内损失权重
+    weight_intra_tactile=config['weight_intra_tactile'],  # 触觉内损失权重
+    pretrained_encoder=config['pretrained_encoder']  # 是否使用预训练权重
+)
+
+# ============================================================================
+# 训练设置
+# ============================================================================
+
+# 确定训练设备（GPU或CPU）
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Training with gpu: {device}.")
+
+# 将模型移动到指定设备
+model = model.to(device)
+
+# 定义优化器（Adam）
+optimizer = torch.optim.Adam(
+    model.parameters(), 
+    lr=config['lr'], 
+    weight_decay=config['weight_decay']
+)
+
+# 定义学习率调度器（每10轮衰减0.9倍）
+scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.9)
+
+# 创建TensorBoard日志记录器（保存到指定的绝对路径）
+timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
+log_dir = f'/data1/czz/szh/mvitac_ckpt/{timestamp}'
+os.makedirs(log_dir, exist_ok=True)
+writer = SummaryWriter(log_dir=log_dir)
+print(f"日志和模型将保存到: {log_dir}")
+
+# 配置日志记录
+logging.basicConfig(
+    filename=os.path.join(writer.log_dir, 'training.log'), 
+    level=logging.DEBUG
+)
+
+# 定义损失函数（交叉熵）
+criterion = torch.nn.CrossEntropyLoss().to(device)
+
+# 记录训练开始信息
+logging.info(f"Start MViTaC training for {config['epochs']} epochs.")
+logging.info(f"Training with gpu: {device}.")
+
+# 初始化最佳准确率
+best_acc = 0
+
+# 初始化Top-5最小loss追踪器（使用最大堆，存储(loss, epoch)）
+# Python的heapq是最小堆，所以存储负loss值来实现最大堆
+top5_best_models = []  # 存储 (-loss, epoch, model_path)
+
+# 初始化Weights & Biases（如果启用）
+if config['use_wandb']:
+    wandb.init(project="mvitac_pretraining", config=config)
+    # 设置运行名称
+    wandb.run.name = f"{config['nn_model']}_lr_{config['lr']}_batch_{config['batch_size']}_epochs_{config['epochs']}"
+
+# ============================================================================
+# 训练循环
+# ============================================================================
+
+for epoch in range(config['epochs']):
+    # 初始化当前轮次的损失累加器
+    loss_epoch = 0
+    vis_loss_intra_epoch = 0  # 视觉模态内损失
+    tac_loss_intra_epoch = 0  # 触觉模态内损失
+    vis_tac_inter_epoch = 0  # 视觉到触觉跨模态损失
+    tac_vis_inter_epoch = 0  # 触觉到视觉跨模态损失
+    
+    # 创建进度条
+    pbar = tqdm(train_loader)
+    
+    # 遍历训练数据
+    for idx, values in enumerate(pbar):
+        # 解包数据：query和key的视觉图像、触觉图像、标签
+        x_vision_q, x_vision_k, x_tactile_q, x_tactile_k, label = values
+        
+        # 设置模型为训练模式
+        model.train()
+        
+        # 将数据移动到设备（GPU/CPU）
+        x_vision_q = x_vision_q.to(device, non_blocking=True)
+        x_vision_k = x_vision_k.to(device, non_blocking=True)
+        x_tactile_q = x_tactile_q.to(device, non_blocking=True)
+        x_tactile_k = x_tactile_k.to(device, non_blocking=True)
+
+        # 前向传播，计算损失
+        loss, vis_loss_intra, tac_loss_intra, vis_tac_inter, tac_vis_inter, logits, labels = model(
+            x_vision_q, x_vision_k, x_tactile_q, x_tactile_k
+        )
+        
+        # 累加各项损失
+        loss_epoch += loss.item()
+        vis_loss_intra_epoch += vis_loss_intra.item()
+        tac_loss_intra_epoch += tac_loss_intra.item()
+        vis_tac_inter_epoch += vis_tac_inter.item()
+        tac_vis_inter_epoch += tac_vis_inter.item()
+
+        # 反向传播和优化
+        optimizer.zero_grad()  # 清空梯度
+        loss.backward()  # 计算梯度
+        optimizer.step()  # 更新参数
+        
+        # 更新进度条显示
+        pbar.set_description(f"Epoch {epoch}:\tTrain loss: {loss_epoch / (idx + 1):.2f}")
+    
+    # 每隔指定轮数记录日志
+    if epoch % config['log_every_n_epochs'] == 0:
+        # 计算Top-1准确率，如果logits维度>=5则计算Top-5
+        # 在对比学习中，logits的第二维度等于batch size
+        max_k = min(5, logits.size(1))  # 取5和logits维度的最小值
+        if max_k >= 5:
+            top1, top5 = accuracy(logits, labels, topk=(1, 5))
+        else:
+            top1 = accuracy(logits, labels, topk=(1,))
+            top5 = top1  # 如果无法计算top5，就用top1代替
+        
+        # 记录到TensorBoard
+        writer.add_scalar('loss', loss_epoch / len(train_loader), global_step=epoch)
+        writer.add_scalar('loss/vis_loss_intra', vis_loss_intra_epoch / len(train_loader), global_step=epoch)
+        writer.add_scalar('loss/tac_loss_intra', tac_loss_intra_epoch / len(train_loader), global_step=epoch)
+        writer.add_scalar('loss/vis_tac_inter', vis_tac_inter_epoch / len(train_loader), global_step=epoch)
+        writer.add_scalar('loss/tac_vis_inter', tac_vis_inter_epoch / len(train_loader), global_step=epoch)
+        writer.add_scalar('acc/top1', top1[0], global_step=epoch)
+        writer.add_scalar('acc/top5', top5[0], global_step=epoch)
+        writer.add_scalar('learning_rate', scheduler.get_last_lr()[0], global_step=epoch)
+        
+        # 如果当前准确率是最佳的，保存模型
+        if top1[0] > best_acc:
+            best_acc = top1[0]
+            # 保存视觉和触觉编码器的权重
+            save_checkpoint({
+                'epoch': epoch,
+                'arch': 'resnet18',
+                'state_dict_vis': model.vision_base_q.state_dict(),
+                'state_dict_tac': model.tactile_base_q.state_dict(),
+                'state_dict_vis_head_intra': model.vision_head_intra_q.state_dict(),
+                'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+                'state_dict_vis_head_inter': model.vision_head_inter_q.state_dict(),
+                'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),'optimizer': optimizer.state_dict(),
+            }, filename=os.path.join(writer.log_dir, 'model_{}_best_{}.pth'.format(epoch, config["model_name"])))
+        
+        # 保存loss最小的Top-5模型
+        current_loss = loss_epoch / len(train_loader)
+        model_filename = os.path.join(writer.log_dir, f'model_epoch_{epoch:04d}_loss_{current_loss:.4f}.pth')
+        
+        if len(top5_best_models) < 5:
+            # 还没有5个模型，直接添加
+            heapq.heappush(top5_best_models, (-current_loss, epoch, model_filename))
+            save_checkpoint({
+                'epoch': epoch,
+                'arch': config['nn_model'],
+                'state_dict_vis': model.vision_base_q.state_dict(),
+                'state_dict_tac': model.tactile_base_q.state_dict(),
+                'state_dict_vis_head_intra': model.vision_head_intra_q.state_dict(),
+                'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+                'state_dict_vis_head_inter': model.vision_head_inter_q.state_dict(),
+                'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),
+                'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+                'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'loss': current_loss,
+            }, filename=model_filename)
+            print(f"保存Top-5模型 ({len(top5_best_models)}/5): epoch={epoch}, loss={current_loss:.4f}")
+        elif current_loss < -top5_best_models[0][0]:
+            # 当前loss比最大的loss还小，替换掉最大的
+            worst_loss, worst_epoch, worst_path = heapq.heappop(top5_best_models)
+            # 删除旧的模型文件
+            if os.path.exists(worst_path):
+                os.remove(worst_path)
+                print(f"删除较差模型: epoch={worst_epoch}, loss={-worst_loss:.4f}")
+            # 保存新模型
+            heapq.heappush(top5_best_models, (-current_loss, epoch, model_filename))
+            save_checkpoint({
+                'epoch': epoch,
+                'arch': config['nn_model'],
+                'state_dict_vis': model.vision_base_q.state_dict(),
+                'state_dict_tac': model.tactile_base_q.state_dict(),
+                'state_dict_vis_head_intra': model.vision_head_intra_q.state_dict(),
+                'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+                'state_dict_vis_head_inter': model.vision_head_inter_q.state_dict(),
+                'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),
+                'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+                'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),
+                'optimizer': optimizer.state_dict(),
+                'loss': current_loss,
+            }, filename=model_filename)
+            print(f"更新Top-5模型: epoch={epoch}, loss={current_loss:.4f}")
+        
+        # 记录到Weights & Biases
+        if config['use_wandb']:
+            wandb.log({
+                "epoch": epoch, 
+                "loss": loss_epoch / len(train_loader), 
+                "vis_loss_intra": vis_loss_intra_epoch / len(train_loader),
+                "tac_loss_intra": tac_loss_intra_epoch / len(train_loader), 
+                "vis_tac_inter": vis_tac_inter_epoch / len(train_loader),
+                "tac_vis_inter": tac_vis_inter_epoch / len(train_loader), 
+                "top1": top1[0], 
+                "top5": top5[0],
+                "learning_rate": scheduler.get_last_lr()[0]
+            })
+            wandb.save('models/{}/model_{}_best.pth'.format(config["model_name"], epoch))
+        
+    # 前10轮为预热阶段，不调整学习率
+    if epoch >= 10:
+        scheduler.step()
+    
+    # 记录日志
+    logging.debug(f"Epoch: {epoch}\tLoss: {loss_epoch / len(train_loader)}\tTop1: {top1[0]}\tTop5: {top5[0]}")
+
+# ============================================================================
+# 训练结束，保存最终模型
+# ============================================================================
+
+logging.info("Training has finished.")
+
+# 打印Top-5最佳模型信息
+print("\n" + "="*80)
+print("Top-5 最小Loss模型:")
+print("="*80)
+sorted_models = sorted(top5_best_models, key=lambda x: -x[0])  # 按loss从小到大排序
+for i, (neg_loss, epoch, path) in enumerate(sorted_models, 1):
+    print(f"{i}. Epoch {epoch:4d} | Loss: {-neg_loss:.4f} | Path: {os.path.basename(path)}")
+print("="*80)
+
+# 保存最终的模型检查点
+checkpoint_name = 'checkpoint_{:04d}.pth.tar'.format(config['epochs'])
+save_checkpoint({
+    'epoch': config['epochs'],
+    'arch': config['nn_model'],
+    'state_dict_vis': model.vision_base_q.state_dict(),
+    'state_dict_tac': model.tactile_base_q.state_dict(),
+    'state_dict_vis_head_intra': model.vision_head_intra_q.state_dict(),
+    'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+    'state_dict_vis_head_inter': model.vision_head_inter_q.state_dict(),
+    'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),
+                'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+                'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),
+                'state_dict_tac_head_intra': model.tactile_head_intra_q.state_dict(),
+                'state_dict_tac_head_inter': model.tactile_head_inter_q.state_dict(),   
+    'optimizer': optimizer.state_dict(),
+}, filename=os.path.join(writer.log_dir, checkpoint_name))
+
+logging.info(f"Model checkpoint and metadata has been saved at {writer.log_dir}.")

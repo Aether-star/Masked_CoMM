@@ -1,0 +1,7 @@
+name: "calandra"
+
+data_module:
+  _target_: dataset.calandra.CalandraDataModule
+  root_dir: "/data1/czz/szh/Calandra_data/calandra_objects_split_object_wise"
+  batch_size: 128
+  num_workers: 20

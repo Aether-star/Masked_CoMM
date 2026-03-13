@@ -1,0 +1,61 @@
+data:
+  name: calandra
+  data_module:
+    _target_: dataset.calandra.CalandraDataModule
+    root_dir: /data1/czz/szh/Calandra_data/calandra_objects_split_object_wise
+    batch_size: 512
+    num_workers: 20
+seed: 42
+mode: train
+trainer:
+  _target_: pytorch_lightning.Trainer
+  accelerator: gpu
+  strategy: ddp_find_unused_parameters_true
+  devices: 2
+  num_nodes: 1
+  max_epochs: 240
+  default_root_dir: .
+  use_distributed_sampler: true
+  deterministic: false
+  check_val_every_n_epoch: 1
+  num_sanity_val_steps: 1
+  inference_mode: false
+optim:
+  lr: 0.0048
+  weight_decay: 0.0001
+  scheduler:
+    name: CosineAnnealingLR
+    T_max: 240
+    eta_min: 4.0e-06
+model:
+  encoders:
+  - _target_: models.alexnet.AlexNetEncoder
+    latent_dim: 256
+    dropout: 0.5
+    global_pool: ''
+    input_channels: 3
+  - _target_: models.alexnet.AlexNetEncoder
+    latent_dim: 256
+    dropout: 0.5
+    global_pool: ''
+    input_channels: 6
+  projection:
+    _target_: pl_modules.comm.CoMM._build_mlp
+    in_dim: 40
+    mlp_dim: 512
+    out_dim: 256
+  loss_kwargs:
+    temperature: 0.1
+  adapters:
+  - _target_: models.input_adapters.PatchedInputAdapter
+    num_channels: 256
+    stride_level: 1
+    patch_size_full: 1
+    dim_tokens: 40
+    image_size: 224
+  - _target_: models.input_adapters.PatchedInputAdapter
+    num_channels: 256
+    stride_level: 1
+    patch_size_full: 1
+    dim_tokens: 40
+    image_size: 224

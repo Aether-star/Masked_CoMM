@@ -1,0 +1,69 @@
+✅ 随机种子已设置为: 42
+使用设备: cuda
+
+📊 加载测试集数据（Unseen Objects）...
+测试集样本数: 978
+
+🔧 加载模型: /data1/czz/szh/Masked_CoMM_ckpt/2026-02-10-17-42/checkpoint-loss-epoch=79-val_loss=0.33.ckpt
+从配置重建模型: embed_dim=128, n_heads=4, n_layers=2
+
+============================================================
+场景1: 无遮挡（基准性能）
+============================================================
+提取特征（无遮挡）...
+/home/czz/miniconda3/envs/multi/lib/python3.8/site-packages/torch/functional.py:504: UserWarning: torch.meshgrid: in an upcoming release, it will be required to pass the indexing argument. (Triggered internally at /opt/conda/conda-bld/pytorch_1695392020195/work/aten/src/ATen/native/TensorShape.cpp:3526.)
+  return _VF.meshgrid(tensors, **kwargs)  # type: ignore[attr-defined]
+训练二分类器（无遮挡）...
+  Epoch 20: Train Loss: 0.5301, Test Acc: 0.7449
+  Epoch 40: Train Loss: 0.4784, Test Acc: 0.7653
+  Epoch 60: Train Loss: 0.4539, Test Acc: 0.7551
+
+📈 无遮挡性能:
+  Accuracy: 75.51%
+  Precision: 78.12%
+  Recall: 83.33%
+  F1-Score: 80.65%
+  Confusion Matrix:
+[[ 48  28]
+ [ 20 100]]
+
+============================================================
+场景2: 50%视觉遮挡（鲁棒性测试）
+============================================================
+应用视觉遮挡: 50% Patch Masking
+提取特征（50%视觉遮挡）...
+使用无遮挡训练的分类器评估遮挡数据...
+
+📉 50%视觉遮挡性能:
+  Accuracy: 61.22%
+  Precision: 61.22%
+  Recall: 100.00%
+  F1-Score: 75.95%
+  Confusion Matrix:
+[[  0  76]
+ [  0 120]]
+
+============================================================
+性能下降率分析（Performance Drop Rate）
+============================================================
+Accuracy Drop: 18.92%
+Precision Drop: 21.63%
+Recall Drop: -20.00%
+F1-Score Drop: 5.82%
+
+============================================================
+📊 抓取成功率预测 - 视觉遮挡鲁棒性评估总结
+============================================================
+模型: Masked_CoMM
+数据集: Calandra (Object-wise Split, Test Set)
+任务: 抓取成功/失败预测（二分类）
+遮挡策略: Patch-level Masking (50%)
+
+性能对比:
+指标                   无遮挡             50%遮挡           下降率       
+------------------------------------------------------------
+Accuracy              75.51%          61.22%          18.92%
+Precision             78.12%          61.22%          21.63%
+Recall                83.33%         100.00%         -20.00%
+F1-Score              80.65%          75.95%           5.82%
+============================================================

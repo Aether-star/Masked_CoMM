@@ -1,0 +1,350 @@
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+from dataset.calandra import CalandraDataset, CalandraDataModule
+from pl_modules.comm import Masked_CoMM
+from models.mmfusion import MMFusion
+from models.resnet import ResNet18Encoder
+from models.input_adapters import PatchedInputAdapter
+import numpy as np
+import os
+
+# 设备设置
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"使用设备: {device}")
+
+# 类别映射到软硬、粗糙/光滑的关系
+def get_object_attributes():
+    """
+    定义物体类别到软硬、粗糙/光滑的映射关系
+    """
+    return {
+        # 类别: (软硬, 粗糙/光滑)
+        '3d_printed_blue_connector': ('hard', 'smooth'),
+        '3d_printed_white_ball': ('hard', 'smooth'),
+        'aspirin': ('hard', 'smooth'),
+        'bandaid_box': ('hard', 'smooth'),
+        'brown_paper_cup_2_upside': ('soft', 'rough'),
+        'chocolate_shake': ('soft', 'smooth'),
+        'cinnamon': ('hard', 'rough'),
+        'dog_toy_ice_cream_cone': ('soft', 'rough'),
+        'emergency_stop_button_for_sawyer': ('hard', 'smooth'),
+        'fake_flower_in_pot': ('soft', 'smooth'),
+        'fox_head': ('hard', 'smooth'),
+        'french_dip': ('soft', 'rough'),
+        'happy_fall_stone': ('hard', 'rough'),
+        'international_travel_adapter': ('hard', 'smooth'),
+        'lemon': ('hard', 'rough'),
+        'lime': ('hard', 'rough'),
+        'mentos_gum_can': ('hard', 'smooth'),
+        'metal_can': ('hard', 'smooth'),
+        'metal_cylinder_with_holes': ('hard', 'smooth'),
+        'monster_truck': ('hard', 'smooth'),
+        'muffin': ('soft', 'rough'),
+        'ogx_shampoo': ('hard', 'smooth'),
+        'onion': ('hard', 'rough'),
+        'peanut_butter': ('soft', 'smooth'),
+        'plastic_cow': ('hard', 'smooth'),
+        'plastic_duck': ('hard', 'smooth'),
+        'playdoh_container': ('hard', 'smooth'),
+        'potato': ('soft', 'rough'),
+        'purple_small_plastic_fruit': ('hard', 'smooth'),
+        'red_apple': ('hard', 'smooth'),
+        'red_bull': ('hard', 'smooth'),
+        'red_turtle': ('hard', 'smooth'),
+        'rubics_cube': ('hard', 'smooth'),
+        'set_small_plastic_men_police_man': ('hard', 'smooth'),
+        'small_coffe_cup': ('hard', 'smooth'),
+        'soft_beer_bottle_holder': ('soft', 'smooth'),
+        'soft_blue_hexagon': ('soft', 'smooth'),
+        'soft_red_cube': ('soft', 'smooth'),
+        'soft_zebra': ('soft', 'smooth'),
+        'webcam_box': ('hard', 'smooth')
+    }
+
+class LinearClassifier(nn.Module):
+    """
+    线性分类器，用于评估提取的特征
+    """
+    def __init__(self, num_classes, feature_dim=256):
+        super(LinearClassifier, self).__init__()
+        self.linear = nn.Linear(feature_dim, num_classes)
+    
+    def forward(self, x):
+        return self.linear(x)
+
+def load_model(checkpoint_path):
+    """
+    加载Masked_CoMM模型
+    """
+    # 加载checkpoint
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    
+    # 从checkpoint中提取配置和状态
+    cfg = checkpoint['hyper_parameters']
+    state_dict = checkpoint['state_dict']
+
+    # 兼容两种格式：DictConfig / 普通 dict
+    optim_kwargs = cfg.optim if hasattr(cfg, "optim") else cfg.get("optim", {})
+    
+    # 重建模型
+    # 1. 重建编码器（与当前训练脚本一致：ResNet18 + 返回 layer4 特征图(512通道)）
+    encoders = [
+        ResNet18Encoder(input_channels=3, latent_dim=512, global_pool=""),
+        ResNet18Encoder(input_channels=6, latent_dim=512, global_pool=""),
+    ]
+    
+    # 2. 重建输入适配器（需与 ResNet layer4 输出通道对齐）
+    adapters = [
+        PatchedInputAdapter(num_channels=512, stride_level=1, patch_size_full=1, dim_tokens=256, image_size=224),
+        PatchedInputAdapter(num_channels=512, stride_level=1, patch_size_full=1, dim_tokens=256, image_size=224),
+    ]
+    
+    # 3. 重建MMFusion
+    mmfusion = MMFusion(
+        encoders=encoders,
+        input_adapters=adapters,
+        embed_dim=256,
+        fusion="concat",
+        pool="cls",
+        n_heads=8,
+        n_layers=4,
+        add_bias_kv=False,
+        dropout=0,
+        mask_prob=0.5,
+        mask_prob_end=0.8,
+        mask_schedule="linear"
+    )
+    
+    # 4. 重建投影头
+    projection = Masked_CoMM._build_mlp(in_dim=256, mlp_dim=512, out_dim=256)
+    
+    # 5. 重建Masked_CoMM模型
+    model = Masked_CoMM(
+        encoder=mmfusion,
+        projection=projection,
+        optim_kwargs=optim_kwargs,
+        loss_kwargs={"temperature": 0.1},
+        mask_prob=0.5,
+        mask_prob_end=0.8,
+        mask_schedule="linear"
+    )
+    
+    # 加载状态字典
+    model.load_state_dict(state_dict)
+    model = model.to(device)
+    model.eval()
+    
+    return model
+
+def extract_features(model, dataloader):
+    """
+    从模型中提取特征
+    """
+    features = []
+    labels = []
+    
+    with torch.no_grad():
+        for batch in dataloader:
+            modalities, y = batch
+            # 将模态数据移到设备
+            modalities = [mod.to(device) for mod in modalities]
+            
+            # 提取特征
+            all_masks = model.gen_all_possible_masks(len(modalities))
+            z = model.encoder(modalities, mask_modalities=all_masks[-1:])  # 仅使用完整模态掩码
+            z = model.head(z[0])
+            
+            features.append(z.cpu().numpy())
+            labels.append(y.cpu().numpy())
+    
+    features = np.concatenate(features, axis=0)
+    labels = np.concatenate(labels, axis=0)
+    
+    return features, labels
+
+
+def _get_base_dataset(ds):
+    """Subset -> underlying dataset; otherwise return itself."""
+    return ds.dataset if hasattr(ds, "dataset") else ds
+
+
+def remap_labels_to_train_space(labels: np.ndarray, src_idx_to_class: dict, train_class_to_idx: dict) -> np.ndarray:
+    """
+    将任意 split 产生的 label index（依赖各自 class_to_idx）统一映射到 train 的 class_to_idx 空间。
+    这是必须的：CalandraDataset 会在每个 split 下重新生成 class_to_idx，数值编码可能不一致。
+    """
+    class_names = [src_idx_to_class[int(i)] for i in labels]
+    remapped = []
+    for name in class_names:
+        if name in train_class_to_idx:
+            remapped.append(train_class_to_idx[name])
+        else:
+            # 标记为 -1，后续会过滤掉
+            remapped.append(-1)
+    return np.array(remapped, dtype=np.int64)
+
+def train_classifier(train_features, train_labels, test_features, test_labels, num_classes):
+    """
+    训练线性分类器
+    """
+    # 创建线性分类器
+    classifier = LinearClassifier(num_classes, feature_dim=train_features.shape[1]).to(device)
+    
+    # 优化器和损失函数
+    optimizer = torch.optim.Adam(classifier.parameters(), lr=1e-3, weight_decay=1e-4)
+    criterion = nn.CrossEntropyLoss()
+    
+    # 转换为张量
+    train_features = torch.tensor(train_features).to(device)
+    train_labels = torch.tensor(train_labels).to(device)
+    test_features = torch.tensor(test_features).to(device)
+    test_labels = torch.tensor(test_labels).to(device)
+    
+    # 训练分类器
+    classifier.train()
+    for epoch in range(60):
+        optimizer.zero_grad()
+        logits = classifier(train_features)
+        loss = criterion(logits, train_labels)
+        loss.backward()
+        optimizer.step()
+        
+        if (epoch + 1) % 10 == 0:
+            # 验证
+            classifier.eval()
+            with torch.no_grad():
+                test_logits = classifier(test_features)
+                test_loss = criterion(test_logits, test_labels)
+                test_acc = (test_logits.argmax(dim=1) == test_labels).float().mean()
+            classifier.train()
+            print(f"Epoch {epoch+1}: Train Loss: {loss.item():.4f}, Test Loss: {test_loss.item():.4f}, Test Acc: {test_acc.item():.4f}")
+    
+    # 最终评估
+    classifier.eval()
+    with torch.no_grad():
+        test_logits = classifier(test_features)
+        test_acc = (test_logits.argmax(dim=1) == test_labels).float().mean()
+        test_preds = test_logits.argmax(dim=1).cpu().numpy()
+    
+    return test_preds, test_acc.item()
+
+def calculate_attributes_accuracy(preds, true_classes, idx_to_class):
+    """
+    计算软硬、粗糙/光滑的准确率
+    """
+    object_attrs = get_object_attributes()
+    
+    # 将预测索引转换为类别名称
+    pred_classes = [idx_to_class[pred] for pred in preds]
+    
+    # 计算软硬准确率
+    hard_soft_correct = 0
+    rough_smooth_correct = 0
+    total = len(preds)
+    
+    for pred, true in zip(pred_classes, true_classes):
+        true_attrs = object_attrs[true]
+        pred_attrs = object_attrs[pred]
+        
+        if pred_attrs[0] == true_attrs[0]:
+            hard_soft_correct += 1
+        if pred_attrs[1] == true_attrs[1]:
+            rough_smooth_correct += 1
+    
+    hard_soft_acc = hard_soft_correct / total
+    rough_smooth_acc = rough_smooth_correct / total
+    
+    return hard_soft_acc, rough_smooth_acc
+
+def main():
+    # 1. 数据集准备
+    dataset_path = "/data1/czz/szh/Calandra_data/calandra_objects_split_object_wise"
+    batch_size = 32
+    num_workers = 4
+    
+    # 创建数据模块，只评估 during 阶段的数据
+    data_module = CalandraDataModule(root_dir=dataset_path, batch_size=batch_size, num_workers=num_workers, phase='during')
+    # 线性评估（Linear Probe）标准做法：
+    # - 冻结 backbone，仅用 train split 的特征训练线性分类器
+    # - 在 test split 的特征上测试
+    data_module.setup(stage='fit')
+    # 线性评估提取特征时不需要打乱顺序（shuffle=False 更可复现）
+    train_loader = DataLoader(
+        data_module.train_data,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=True,
+    )
+
+    # idx_to_class / class_to_idx 可能在 Subset.dataset 上
+    base_train_ds = _get_base_dataset(train_loader.dataset)
+    idx_to_class = base_train_ds.idx_to_class
+    class_to_idx = base_train_ds.class_to_idx
+    num_classes = len(idx_to_class)
+
+    # 注意：Calandra 的数据目录是 object-wise split（train/test 物体集合可能不同）。
+    # 因此“按 object 类别做 linear probe 并在 test 上评估”在数学上不成立（test 里会有 train 没见过的类）。
+    # 这里默认用 val_data（来自 train 内部划分）作为类别评估集，保证 label 空间一致。
+    val_loader = DataLoader(
+        data_module.val_data,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        persistent_workers=True,
+    )
+    base_val_ds = _get_base_dataset(val_loader.dataset)
+    
+    # 2. 加载模型
+    # 请根据实际情况修改模型路径
+    # checkpoint_path = r"/data1/czz/szh/Masked_CoMM_ckpt/checkpoint-loss-epoch=233-val_loss=0.43.ckpt"
+    checkpoint_path = r"/data1/czz/szh/Masked_CoMM_ckpt/2026-01-26-15:20/checkpoint-loss-epoch=159-val_loss=0.02.ckpt"
+    print(f"加载模型: {checkpoint_path}")
+    model = load_model(checkpoint_path)
+    
+    # 3. 提取特征
+    print("提取特征（train/test）...")
+    train_features, train_labels = extract_features(model, train_loader)
+    test_features, test_labels = extract_features(model, val_loader)
+
+    # 重要：统一 train/test 的 label 编码到同一套 class_to_idx（以 train 为准）
+    # 否则 train_labels 和 test_labels 的数字含义可能不同，Category Accuracy 会异常偏低。
+    train_labels = remap_labels_to_train_space(train_labels, base_train_ds.idx_to_class, class_to_idx)
+    test_labels = remap_labels_to_train_space(test_labels, base_val_ds.idx_to_class, class_to_idx)
+
+    # 过滤掉 test 中在 train 里未出现的类别（label == -1），否则无法线性分类
+    if (test_labels == -1).any():
+        mask = test_labels != -1
+        dropped = int((~mask).sum())
+        print(f"警告：test 集有 {dropped} 个样本的类别在 train 中不存在，已从评估中移除。")
+        test_features = test_features[mask]
+        test_labels = test_labels[mask]
+    if len(test_labels) == 0:
+        print("错误：评估集在映射/过滤后为空，无法计算 Category Accuracy。")
+        return
+    
+    # 4. 训练线性分类器进行评估
+    print("训练线性分类器...")
+    test_preds, category_acc = train_classifier(
+        train_features, train_labels, test_features, test_labels, num_classes
+    )
+    
+    # 5. 将真实标签转换为类别名称
+    true_classes = [idx_to_class[label] for label in test_labels]
+    
+    # 6. 计算属性准确率
+    hard_soft_acc, rough_smooth_acc = calculate_attributes_accuracy(
+        test_preds, true_classes, idx_to_class
+    )
+    
+    # 7. 打印结果
+    print("\n=== 评估结果 ===")
+    print(f"Category Accuracy%: {category_acc * 100:.2f}%")
+    print(f"Hard/Soft Accuracy (%): {hard_soft_acc * 100:.2f}%")
+    print(f"Rough/Smooth Accuracy (%): {rough_smooth_acc * 100:.2f}%")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,515 @@
+"""
+模型评估脚本（修复版）
+该脚本用于评估预训练的MVitAC模型在下游分类任务上的性能
+使用线性分类器在冻结的特征提取器上进行训练和测试
+
+修复内容：
+1. 动态获取类别数（不再硬编码为10）
+2. 添加物理属性评估（软硬、粗糙/光滑）
+3. 使用离线特征提取提升效率
+4. 从文件名提取物体类别标签（CalandraLabel只返回success/failure）
+"""
+
+import torch
+from torchvision import models
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+from data_aug.contrastive_learning_dataset import ContrastiveLearningDataset
+from tqdm import tqdm
+import numpy as np
+import os
+import wandb
+import random
+
+
+def set_seed(seed=42):
+    """设置所有随机种子以确保可复现性"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)  # 多GPU
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    print(f"✅ 随机种子已设置为: {seed}")
+
+
+# ============================================================================
+# 物理属性映射（与Masked_CoMM保持一致）
+# ============================================================================
+def get_object_attributes():
+    """
+    定义物体类别到软硬、粗糙/光滑的映射关系
+    """
+    return {
+        # 类别: (软硬, 粗糙/光滑)
+        '3d_printed_blue_connector': ('hard', 'smooth'),
+        '3d_printed_white_ball': ('hard', 'smooth'),
+        'aspirin': ('hard', 'smooth'),
+        'bandaid_box': ('hard', 'smooth'),
+        'brown_paper_cup_2_upside': ('soft', 'rough'),
+        'chocolate_shake': ('soft', 'smooth'),
+        'cinnamon': ('hard', 'rough'),
+        'dog_toy_ice_cream_cone': ('soft', 'rough'),
+        'emergency_stop_button_for_sawyer': ('hard', 'smooth'),
+        'fake_flower_in_pot': ('soft', 'smooth'),
+        'fox_head': ('hard', 'smooth'),
+        'french_dip': ('soft', 'rough'),
+        'happy_fall_stone': ('hard', 'rough'),
+        'international_travel_adapter': ('hard', 'smooth'),
+        'lemon': ('hard', 'rough'),
+        'lime': ('hard', 'rough'),
+        'mentos_gum_can': ('hard', 'smooth'),
+        'metal_can': ('hard', 'smooth'),
+        'metal_cylinder_with_holes': ('hard', 'smooth'),
+        'monster_truck': ('hard', 'smooth'),
+        'muffin': ('soft', 'rough'),
+        'ogx_shampoo': ('hard', 'smooth'),
+        'onion': ('hard', 'rough'),
+        'peanut_butter': ('soft', 'smooth'),
+        'plastic_cow': ('hard', 'smooth'),
+        'plastic_duck': ('hard', 'smooth'),
+        'playdoh_container': ('hard', 'smooth'),
+        'potato': ('soft', 'rough'),
+        'purple_small_plastic_fruit': ('hard', 'smooth'),
+        'red_apple': ('hard', 'smooth'),
+        'red_bull': ('hard', 'smooth'),
+        'red_turtle': ('hard', 'smooth'),
+        'rubics_cube': ('hard', 'smooth'),
+        'set_small_plastic_men_police_man': ('hard', 'smooth'),
+        'small_coffe_cup': ('hard', 'smooth'),
+        'soft_beer_bottle_holder': ('soft', 'smooth'),
+        'soft_blue_hexagon': ('soft', 'smooth'),
+        'soft_red_cube': ('soft', 'smooth'),
+        'soft_zebra': ('soft', 'smooth'),
+        'webcam_box': ('hard', 'smooth')
+    }
+
+# ============================================================================
+# 特征提取器
+# ============================================================================
+class FeatureExtractor(nn.Module):
+    """
+    专门用于提取特征的编码器类
+    """
+    def __init__(self, checkpoint_path, nn_model='resnet18'):
+        super(FeatureExtractor, self).__init__()
+        self.nn_model = nn_model
+        
+        # 创建编码器
+        self.rgb_encoder = self._create_resnet(3)
+        self.tactile_encoder = self._create_resnet(6)
+        
+        # 🔥 添加投影头（与训练时一致）
+        # self.rgb_projection = self._create_projection_head()  # 不使用projection head
+        # self.tactile_projection = self._create_projection_head()  # 不使用projection head
+        
+        # 加载权重
+        checkpoint = torch.load(checkpoint_path, map_location='cpu')
+        
+        def adapt_dict(d):
+            return {'.'.join(k.split('.')[1:]): v for k, v in d.items()}
+            
+        self.rgb_encoder.load_state_dict(adapt_dict(checkpoint['state_dict_vis']), strict=False)
+        self.tactile_encoder.load_state_dict(adapt_dict(checkpoint['state_dict_tac']), strict=False)
+        
+        # 🔥 加载projection head权重（如果存在）
+        # 不再加载projection head权重（因为我们不使用它）
+        print("✅ 使用base encoder的512维特征（不使用projection head）")
+        
+        self.eval()  # 提取特征时必须是 eval 模式
+
+    def _create_projection_head(self):
+        """创建投影头（与训练时的head_intra一致）"""
+        if self.nn_model == 'resnet18':
+            return nn.Sequential(
+                nn.Linear(512, 2048),
+                nn.ReLU(),
+                nn.Dropout(0.5),
+                nn.Linear(2048, 128)
+            )
+        elif self.nn_model == 'resnet50':
+            return nn.Sequential(
+                nn.Linear(2048, 2048),
+                nn.ReLU(),
+                nn.Dropout(0.5),
+                nn.Linear(2048, 128)
+            )
+    
+
+    def _create_resnet(self, n_channels):
+        """创建ResNet编码器"""
+        resnet = models.resnet18(pretrained=False) if self.nn_model == 'resnet18' else models.resnet50(pretrained=False)
+        if n_channels != 3:
+            resnet.conv1 = nn.Conv2d(n_channels, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        return nn.Sequential(*list(resnet.children())[:-2], nn.AdaptiveAvgPool2d((1, 1)), nn.Flatten())
+
+    @torch.no_grad()
+    def forward(self, rgb, tac):
+        """前向传播，直接使用base encoder的512维特征（不使用projection head）"""
+        # 提取base特征
+        f_v_base = self.rgb_encoder(rgb)      # [B, 512]
+        f_t_base = self.tactile_encoder(tac)  # [B, 512]
+        
+        # 直接拼接base特征（与ipynb保持一致）
+        return torch.cat((f_v_base, f_t_base), dim=1)  # [B, 1024]
+
+# ============================================================================
+# 线性分类器
+# ============================================================================
+class SimpleLinearHead(nn.Module):
+    """超轻量线性分类器"""
+    def __init__(self, in_dim, num_classes):
+        super().__init__()
+        self.fc = nn.Linear(in_dim, num_classes)
+        
+    def forward(self, x):
+        return self.fc(x)
+
+# ============================================================================
+# 辅助函数
+# ============================================================================
+def get_offline_features_and_labels(model, dataset, device, batch_size=256, num_workers=16):
+    """
+    离线提取所有特征和物体类别标签
+    注意：CalandraLabel数据集返回的是success/failure标签，我们需要从文件名提取物体类别
+    """
+    model.to(device)
+    all_features = []
+    all_labels = []
+    
+    # 首先从数据集中提取类别映射
+    print("从文件名提取物体类别...")
+    classes = set()
+    for sample in dataset.samples:
+        gelA_path = sample[0]
+        filename = gelA_path.name
+        parts = filename.replace('.png', '').split('_')
+        
+        try:
+            success_idx = parts.index('success') if 'success' in parts else parts.index('failure')
+            object_name = '_'.join(parts[:success_idx])
+            classes.add(object_name)
+        except ValueError:
+            continue
+    
+    class_to_idx = {cls: idx for idx, cls in enumerate(sorted(classes))}
+    idx_to_class = {v: k for k, v in class_to_idx.items()}
+    
+    print(f"发现 {len(class_to_idx)} 个物体类别")
+    
+    # 创建数据加载器
+    from data_aug.contrastive_learning_dataset import ContrastiveLearningDataset
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, 
+                       num_workers=num_workers, pin_memory=True)
+    
+    print("正在提取特征...")
+    with torch.no_grad():
+    sample_idx = 0
+            for data in tqdm(loader):
+                rgb_q, _, tac_q, _, _ = data  # 忽略原始的success/failure标签
+                
+                # 提取特征
+                feat = model(rgb_q.to(device), tac_q.to(device))
+                all_features.append(feat.cpu())
+                
+                # 从文件名提取物体类别标签
+                batch_size_actual = rgb_q.shape[0]
+                batch_labels = []
+                for i in range(batch_size_actual):
+                    sample = dataset.samples[sample_idx + i]
+                    gelA_path = sample[0]
+                    filename = gelA_path.name
+                    parts = filename.replace('.png', '').split('_')
+                    
+                    try:
+                        success_idx = parts.index('success') if 'success' in parts else parts.index('failure')
+                        object_name = '_'.join(parts[:success_idx])
+                        label = class_to_idx[object_name]
+                        batch_labels.append(label)
+                    except (ValueError, KeyError):
+                        batch_labels.append(-1)
+                
+                all_labels.append(torch.tensor(batch_labels, dtype=torch.long))
+                sample_idx += batch_size_actual
+    
+    features = torch.cat(all_features, dim=0)
+    labels = torch.cat(all_labels, dim=0)
+    
+    return features, labels, class_to_idx, idx_to_class
+
+def calculate_attributes_accuracy(preds, true_labels, idx_to_class):
+    """
+    计算软硬、粗糙/光滑的准确率
+    
+    参数:
+        preds: 预测的类别索引
+        true_labels: 真实的类别索引
+        idx_to_class: 索引到类别名称的映射
+    """
+    object_attrs = get_object_attributes()
+    
+    # 将索引转换为类别名称
+    pred_classes = [idx_to_class[pred] for pred in preds]
+    true_classes = [idx_to_class[label] for label in true_labels]
+    
+    # 计算软硬准确率
+    hard_soft_correct = 0
+    rough_smooth_correct = 0
+    total = len(preds)
+    
+    for pred, true in zip(pred_classes, true_classes):
+        if pred not in object_attrs or true not in object_attrs:
+            continue
+            
+        true_attrs = object_attrs[true]
+        pred_attrs = object_attrs[pred]
+        
+        if pred_attrs[0] == true_attrs[0]:
+            hard_soft_correct += 1
+        if pred_attrs[1] == true_attrs[1]:
+            rough_smooth_correct += 1
+    
+    hard_soft_acc = hard_soft_correct / total
+    rough_smooth_acc = rough_smooth_correct / total
+    
+    return hard_soft_acc, rough_smooth_acc
+
+# ============================================================================
+# 主程序
+# ============================================================================
+def main():
+    set_seed(42)  # 设置随机种子确保可复现性
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"使用设备: {device}")
+    
+    # 配置参数
+    checkpoint_path = '/data1/czz/szh/mvitac_ckpt/2026-02-10_15-24-01/model_epoch_0230_loss_4.0361.pth'
+    batch_size = 128  # 降低batch size以适应1024维特征
+    num_workers = 16
+    epochs = 100  # 与ipynb保持一致
+    use_wandb = True
+    
+    # ============================================================================
+    # 1. 数据准备
+    # ============================================================================
+    print("\n=== 加载数据集 ===")
+    dataset = ContrastiveLearningDataset(
+        root_folder='/data1/czz/szh/Calandra_data/calandra_objects_split_object_wise'
+    )
+    train_ds = dataset.get_dataset('calandra_label_train', 2)
+    test_ds = dataset.get_dataset('calandra_label_test', 2)
+    
+    print(f"训练集样本数: {len(train_ds)}")
+    print(f"测试集样本数: {len(test_ds)}")
+    
+    # ============================================================================
+    # 2. 提取特征和标签
+    # ============================================================================
+    print("\n=== 提取特征 ===")
+    print(f"加载模型: {checkpoint_path}")
+    extractor = FeatureExtractor(checkpoint_path)
+    
+    train_X, train_Y, train_class_to_idx, train_idx_to_class = get_offline_features_and_labels(
+        extractor, train_ds, device, batch_size, num_workers
+    )
+    test_X, test_Y, test_class_to_idx, test_idx_to_class = get_offline_features_and_labels(
+        extractor, test_ds, device, batch_size, num_workers
+    )
+    
+    num_train_classes = len(train_class_to_idx)
+    num_test_classes = len(test_class_to_idx)
+    
+    print(f"\n训练特征形状: {train_X.shape}, 标签范围: {train_Y.min()}-{train_Y.max()}")
+    print(f"测试特征形状: {test_X.shape}, 标签范围: {test_Y.min()}-{test_Y.max()}")
+    print(f"训练集类别数: {num_train_classes}")
+    print(f"测试集类别数: {num_test_classes}")
+    print(f"训练集类别: {list(train_class_to_idx.keys())[:5]}... (显示前5个)")
+    print(f"测试集类别: {list(test_class_to_idx.keys())}")
+    
+    # 清理内存
+    del extractor
+    torch.cuda.empty_cache()
+    
+    # ============================================================================
+    # 3. 检查标签空间一致性
+    # ============================================================================
+    print("\n=== 检查标签空间 ===")
+    test_classes = set(test_class_to_idx.keys())
+    train_classes = set(train_class_to_idx.keys())
+    overlap = test_classes & train_classes
+    
+    if len(overlap) == 0:
+        print("⚠️  警告：这是object-wise split，train和test的物体完全不重叠！")
+        print("   Category Accuracy将评估对未见过物体的泛化能力。")
+        print("   物理属性准确率（Hard/Soft, Rough/Smooth）更有意义。")
+    else:
+        print(f"✓ Train和Test有 {len(overlap)} 个共同类别")
+    
+    # ============================================================================
+    # 4. 训练线性分类器
+    # ============================================================================
+    print("\n=== 训练线性分类器 ===")
+    
+    if use_wandb:
+        wandb.init(
+            project="mvitac_calandra_eval_fixed", 
+            name=f"resnet18_offline_{num_train_classes}classes"
+        )
+    
+    # 创建分类器（使用训练集的类别数）
+    classifier = SimpleLinearHead(in_dim=1024, num_classes=num_train_classes).to(device)  # 使用1024维特征（512+512）
+    optimizer = torch.optim.Adam(classifier.parameters(), lr=1e-3, weight_decay=1e-4)
+    criterion = nn.CrossEntropyLoss()
+    
+    # 使用 TensorDataset 加速特征读取
+    offline_train_loader = DataLoader(
+        TensorDataset(train_X, train_Y), 
+        batch_size=batch_size, 
+        shuffle=True
+    )
+    
+    best_train_acc = 0
+    
+    for epoch in range(epochs):
+        classifier.train()
+        total_loss = 0
+        correct = 0
+        
+        for batch_x, batch_y in offline_train_loader:
+            batch_x, batch_y = batch_x.to(device), batch_y.to(device)
+            
+            logits = classifier(batch_x)
+            loss = criterion(logits, batch_y)
+            
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            
+            total_loss += loss.item()
+            correct += (logits.argmax(1) == batch_y).sum().item()
+            
+        train_acc = correct / len(train_X)
+        
+        if train_acc > best_train_acc:
+            best_train_acc = train_acc
+            
+        if (epoch + 1) % 10 == 0:
+            print(f"Epoch {epoch+1}: Train Loss: {total_loss/len(offline_train_loader):.4f} | "
+                  f"Train Acc: {train_acc:.4f}")
+        
+        if use_wandb:
+            wandb.log({
+                "epoch": epoch,
+                "train_loss": total_loss/len(offline_train_loader),
+                "train_acc": train_acc
+            })
+    
+    # ============================================================================
+    # 5. 在训练集上评估（验证分类器学习效果）
+    # ============================================================================
+    print("\n=== 在训练集上评估 ===")
+    classifier.eval()
+    with torch.no_grad():
+        train_logits = classifier(train_X.to(device))
+        train_preds = train_logits.argmax(1).cpu().numpy()
+        train_final_acc = (train_logits.argmax(1) == train_Y.to(device)).float().mean().item()
+    
+    print(f"训练集 Category Accuracy: {train_final_acc * 100:.2f}%")
+    try:
+        print(f"测试集 Category Accuracy (8类): {test_category_acc * 100:.2f}%")
+    except:
+        pass
+    
+    # 计算训练集属性准确率
+    try:
+        train_hard_soft_acc, train_rough_smooth_acc = calculate_attributes_accuracy(
+            train_preds, train_Y.numpy(), train_idx_to_class
+        )
+        print(f"训练集 Hard/Soft Accuracy: {train_hard_soft_acc * 100:.2f}%")
+        print(f"训练集 Rough/Smooth Accuracy: {train_rough_smooth_acc * 100:.2f}%")
+    except Exception as e:
+        print(f"训练集属性评估失败: {e}")
+    
+    # ============================================================================
+    # 6. 在测试集上评估（跨物体泛化）
+    # ============================================================================
+    print("\n=== 在测试集上评估（跨物体泛化） ===")
+    
+    # 由于test的物体类别与train不同，我们需要评估属性而非类别
+    # 但仍然可以看看模型的预测分布
+    with torch.no_grad():
+        test_logits = classifier(test_X.to(device))
+        test_preds = test_logits.argmax(1).cpu().numpy()
+    
+    # 将test的预测映射到train的类别名称
+    test_pred_classes = [train_idx_to_class[pred] for pred in test_preds]
+    test_true_classes = [test_idx_to_class[label] for label in test_Y.numpy()]
+    
+    print(f"测试集预测的类别分布: {np.unique(test_preds, return_counts=True)}")
+    
+    # 计算测试集类别准确率（测试集内部的8个类别）
+    test_category_acc = (test_preds == test_Y.numpy()).mean()
+    print(f"测试集 Category Accuracy (8类): {test_category_acc * 100:.2f}%")
+    
+    # 计算测试集属性准确率（这是最重要的指标）
+    try:
+        # 使用train的idx_to_class来解释预测
+        object_attrs = get_object_attributes()
+        
+        hard_soft_correct = 0
+        rough_smooth_correct = 0
+        total = len(test_preds)
+        
+        for pred_idx, true_label in zip(test_preds, test_Y.numpy()):
+            pred_class = train_idx_to_class[pred_idx]
+            true_class = test_idx_to_class[true_label]
+            
+            if pred_class not in object_attrs or true_class not in object_attrs:
+                continue
+                
+            true_attrs = object_attrs[true_class]
+            pred_attrs = object_attrs[pred_class]
+            
+            if pred_attrs[0] == true_attrs[0]:
+                hard_soft_correct += 1
+            if pred_attrs[1] == true_attrs[1]:
+                rough_smooth_correct += 1
+        
+        test_hard_soft_acc = hard_soft_correct / total
+        test_rough_smooth_acc = rough_smooth_correct / total
+        
+        print(f"测试集 Hard/Soft Accuracy: {test_hard_soft_acc * 100:.2f}%")
+        print(f"测试集 Rough/Smooth Accuracy: {test_rough_smooth_acc * 100:.2f}%")
+        
+        if use_wandb:
+            wandb.log({
+                "test_hard_soft_accuracy": test_hard_soft_acc,
+                "test_rough_smooth_accuracy": test_rough_smooth_acc,
+                "test_category_accuracy": test_category_acc,
+            })
+    except Exception as e:
+        print(f"测试集属性评估失败: {e}")
+    
+    # ============================================================================
+    # 7. 最终结果
+    # ============================================================================
+    print("\n=== 最终评估结果 ===")
+    print(f"训练集 Category Accuracy: {train_final_acc * 100:.2f}%")
+    try:
+        print(f"测试集 Category Accuracy (8类): {test_category_acc * 100:.2f}%")
+    except:
+        pass
+    try:
+        print(f"训练集 Hard/Soft Accuracy: {train_hard_soft_acc * 100:.2f}%")
+        print(f"训练集 Rough/Smooth Accuracy: {train_rough_smooth_acc * 100:.2f}%")
+        print(f"\n测试集 Hard/Soft Accuracy: {test_hard_soft_acc * 100:.2f}%")
+        print(f"测试集 Rough/Smooth Accuracy: {test_rough_smooth_acc * 100:.2f}%")
+    except:
+        pass
+    
+    if use_wandb:
+        wandb.finish()
+
+if __name__ == "__main__":
+    main()

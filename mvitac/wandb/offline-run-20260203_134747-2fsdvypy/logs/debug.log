@@ -1,0 +1,23 @@
+2026-02-03 13:47:47,626 INFO    MainThread:58219 [wandb_setup.py:_flush():80] Current SDK version is 0.23.0
+2026-02-03 13:47:47,626 INFO    MainThread:58219 [wandb_setup.py:_flush():80] Configure stats pid to 58219
+2026-02-03 13:47:47,626 INFO    MainThread:58219 [wandb_setup.py:_flush():80] Loading settings from /home/czz/.config/wandb/settings
+2026-02-03 13:47:47,626 INFO    MainThread:58219 [wandb_setup.py:_flush():80] Loading settings from /home/czz/code/mvitac/wandb/settings
+2026-02-03 13:47:47,626 INFO    MainThread:58219 [wandb_setup.py:_flush():80] Loading settings from environment variables
+2026-02-03 13:47:47,627 INFO    MainThread:58219 [wandb_init.py:setup_run_log_directory():713] Logging user logs to /home/czz/code/mvitac/wandb/offline-run-20260203_134747-2fsdvypy/logs/debug.log
+2026-02-03 13:47:47,627 INFO    MainThread:58219 [wandb_init.py:setup_run_log_directory():714] Logging internal logs to /home/czz/code/mvitac/wandb/offline-run-20260203_134747-2fsdvypy/logs/debug-internal.log
+2026-02-03 13:47:47,627 INFO    MainThread:58219 [wandb_init.py:init():840] calling init triggers
+2026-02-03 13:47:47,627 INFO    MainThread:58219 [wandb_init.py:init():845] wandb.init called with sweep_config: {}
+config: {'train_dataset_name': 'calandra_label_train', 'data_folder': '/data1/czz/szh/Calandra_data/calandra_objects_split_object_wise', 'model_name': 'Calandra', 'num_channels': 6, 'epochs': 30, 'log_every_n_epochs': 10, 'batch_size': 256, 'num_workers': 16, 'lr': 0.001, 'weight_decay': 1e-06, 'momentum': 0.99, 'nn_model': 'resnet18', 'intra_dim': 128, 'inter_dim': 128, 'temperature': 0.07, 'weight_inter_tv': 1, 'weight_inter_vt': 1, 'weight_intra_vision': 1, 'weight_intra_tactile': 1, 'pretrained_encoder': True, 'use_wandb': True, '_wandb': {}}
+2026-02-03 13:47:47,627 INFO    MainThread:58219 [wandb_init.py:init():888] starting backend
+2026-02-03 13:47:47,966 INFO    MainThread:58219 [wandb_init.py:init():891] sending inform_init request
+2026-02-03 13:47:48,003 INFO    MainThread:58219 [wandb_init.py:init():899] backend started and connected
+2026-02-03 13:47:48,024 INFO    MainThread:58219 [wandb_init.py:init():969] updated telemetry
+2026-02-03 13:47:48,099 INFO    MainThread:58219 [wandb_init.py:init():993] communicating run to backend with 90.0 second timeout
+2026-02-03 13:47:48,179 INFO    MainThread:58219 [wandb_init.py:init():1040] starting run threads in backend
+2026-02-03 13:47:48,339 INFO    MainThread:58219 [wandb_run.py:_console_start():2504] atexit reg
+2026-02-03 13:47:48,339 INFO    MainThread:58219 [wandb_run.py:_redirect():2352] redirect: wrap_raw
+2026-02-03 13:47:48,339 INFO    MainThread:58219 [wandb_run.py:_redirect():2421] Wrapping output streams.
+2026-02-03 13:47:48,339 INFO    MainThread:58219 [wandb_run.py:_redirect():2444] Redirects installed.
+2026-02-03 13:47:48,341 INFO    MainThread:58219 [wandb_init.py:init():1080] run started, returning control to user process
+2026-02-03 15:48:01,787 INFO    wandb-AsyncioManager-main:58219 [service_client.py:_forward_responses():80] Reached EOF.
+2026-02-03 15:48:01,787 INFO    wandb-AsyncioManager-main:58219 [mailbox.py:close():137] Closing mailbox, abandoning 0 handles.
